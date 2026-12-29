@@ -21,6 +21,8 @@ ask renomme toutes les photos de ce dossier par date
 ask -c et dans l\'autre sens                  # poursuit la conversation
 make 2>&1 | ask explique l\'erreur
 ask -w -o notes.md les nouveautés de Python   # recherche web, copie dans un fichier
+ask -i capture.png que dit cette erreur       # joint une image
+ask passe sur un modèle qwen avec vision      # ask règle ask
 ask                                           # mode discussion
 ```
 
@@ -34,6 +36,8 @@ Elles marchent dans le shell (`ask /memory`) comme en mode discussion (`/memory`
 | Commande | Effet |
 |---|---|
 | `/model [filtre]`, `/models [filtre]` | choisir, lister les modèles |
+| `/use id` | changer de modèle pour la conversation en cours |
+| `/agents [n°]`, `clear` | lire les échanges avec d'autres modèles |
 | `/persona [nom]`, `new`, `edit`, `show`, `rm` | changer ou créer une personnalité |
 | `/memory`, `add`, `rm`, `edit`, `clear` | gérer les souvenirs |
 | `/chats [n°]`, `clear` | reprendre une conversation |
@@ -45,13 +49,36 @@ Un abonnement NanoGPT est détecté à la configuration : `ask` se limite alors 
 l'usage : `ask /config base_url https://nano-gpt.com/api/v1`. La recherche web (`-w`) est facturée en plus de
 l'abonnement ; elle est refusée si la clef n'autorise pas la dépense.
 
-## Actions
+## Réponses et actions
 
-Chaque commande et chaque écriture est montrée avant d'être faite : `o` oui, `n` non, `t` tout accepter,
-`e` éditer. Tu peux aussi répondre par une phrase, elle est transmise au modèle. `-y` accepte d'avance, sauf
-pour les actions repérées comme risquées (`rm -r`, `dd`, `git push --force`…) et les fichiers sensibles.
-Ce repérage est un garde-fou, **pas un bac à sable** : une commande validée a tous tes droits.
-Les fichiers du dossier courant sont lus sans demander, sauf ceux qui ont l'air sensibles.
+`ask` répond par défaut en texte. S'il faut agir ou vérifier quelque chose, il enchaîne lui-même les commandes,
+les fichiers et les images. Chaque action est triée :
+
+| Niveau | Exemples | Ce qui se passe |
+|---|---|---|
+| Lecture | `ls`, `git status`, fichier du dossier courant | exécutée directement |
+| Modification | `mkdir`, écrire un fichier, commande inconnue | montrée, tu confirmes |
+| Risquée | `rm -r`, `sudo`, `git push --force`, fichier système ou sensible | l'IA doit d'abord la justifier, puis tu confirmes en voyant ses effets et sa raison |
+
+Réponses possibles : `o` oui, `n` non, `t` tout accepter, `e` éditer, ou une phrase transmise au modèle.
+`-y` et `t` ne valent jamais pour les actions risquées. `ask /config confirm toujours` demande aussi pour les
+lectures, `risque` ne demande que pour le risqué.
+
+Ce tri repose sur des listes de motifs et sur l'avis du modèle. C'est un garde-fou, **pas un bac à sable** :
+une commande dangereuse peut passer pour une simple modification, et une commande validée a tous tes droits.
+
+## Autres modèles
+
+`ask` peut poser une question ou déléguer une tâche à un modèle plus puissant, et passer par un modèle doté de
+vision pour lire une image. Relis ces échanges avec `ask /agents`, ou suis-les en direct avec
+`ask /config show_agents on`. Les sous-agents suivent les mêmes confirmations. Ils sont choisis dans le catalogue
+NanoGPT ; pour les fixer : `ask /config expert_model ID` et `ask /config vision_model ID` (`auto` pour revenir au
+choix automatique). Sans abonnement, `ask` demande avant d'appeler un modèle nettement plus cher.
+
+## Personas
+
+La persona par défaut est prudente avec tes fichiers. Quelle que soit la persona, un socle commun donne au modèle
+la distribution, la date, la langue, son propre nom et le mode d'emploi d'`ask` : `ask /persona show base`.
 
 ## Ce qui part chez NanoGPT
 
@@ -69,7 +96,7 @@ l'agent ne sont **pas** masqués.
 | Emplacement | Contenu |
 |---|---|
 | `~/.config/ask/` | réglages, clef API, personas |
-| `~/.local/share/ask/` | mémoire, conversations |
+| `~/.local/share/ask/` | mémoire, conversations, échanges entre modèles |
 | `~/.local/state/ask/` | journal des commandes (14 jours), cache |
 
 ## Tests

@@ -59,8 +59,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(200, json.dumps({"routing": {"billingMode": self.server.billing}}))
         if re.match(r"/api/(subscription/)?v1/models", self.path):
             return self.reply(200, json.dumps({"data": [
-                {"id": "test/alpha", "context_length": 128000, "capabilities": {"tool_calling": True}},
-                {"id": "test/beta", "capabilities": {"tool_calling": False}}]}))
+                {"id": "test/alpha", "context_length": 128000, "capabilities": {"tool_calling": True},
+                 "pricing": {"completion": 1}},
+                {"id": "test/beta", "capabilities": {"tool_calling": False}},
+                {"id": "gros/oeil", "capabilities": {"tool_calling": True, "vision": True, "reasoning": True},
+                 "pricing": {"completion": 4}},
+                {"id": "gros/cerveau", "capabilities": {"tool_calling": True, "reasoning": True},
+                 "pricing": {"completion": 9}},
+                {"id": "gros/cerveau-uncensored", "pricing": {"completion": 20},
+                 "capabilities": {"tool_calling": True, "reasoning": True}}]}))
         self.reply(200, Path(ROOT, self.path.lstrip("/")).read_text(encoding="utf-8"), "text/plain")
 
     def do_POST(self):
@@ -99,6 +106,9 @@ class Base(unittest.TestCase):
                            timeout=30, start_new_session=True)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r
+
+    def last(self):
+        return self.srv.seen[-1][0]["messages"][-1]["content"]
 
     def tty(self, argv, steps, script=(), timeout=20):
         """Lance argv dans un pty ; steps = [(texte attendu, réponse tapée)]."""
@@ -190,9 +200,95 @@ class CliTest(Base):
     def test_no_tty_refuses(self):
         self.ask("fais", script=[call("run_command", command="touch f"), text("bon")])
         self.assertFalse((self.work / "f").exists())
-        self.ask("-y", "fais", script=[call("run_command", command="rm -rf ."), text("bon")])
+        # Risqué : d'abord renvoyé à l'IA pour réflexion, puis refusé sans terminal, même avec -y.
+        self.ask("-y", "fais", script=[call("run_command", command="rm -rf ."),
+                                       call("run_command", command="rm -rf .", effects="tout", justification="car"),
+                                       text("bon")])
         self.assertTrue(self.work.exists())
+        self.assertIn("Demande-toi", self.srv.seen[-2][0]["messages"][-1]["content"])
         self.assertIn("Refusé", self.srv.seen[-1][0]["messages"][-1]["content"])
+
+    def test_reads_run_without_confirmation(self):
+        (self.work / "a.txt").write_text("contenu\n")
+        self.ask("lis", script=[call("run_command", command="cat a.txt | wc -l"), text("ok")])
+        self.assertIn("Code retour : 0\n1", self.last())
+        self.ask("/config", "confirm", "toujours")
+        self.ask("lis", script=[call("run_command", command="cat a.txt"), text("ok")])
+        self.assertIn("Refusé", self.last())
+        self.ask("/config", "confirm", "risque")
+        self.ask("x", script=[call("run_command", command="touch b"), text("ok")])
+        self.assertTrue((self.work / "b").exists())
+
+    def test_risky_writes(self):
+        self.ask("-y", "x", script=[call("write_file", path="~/.bashrc", content="x"), text("ok")])
+        self.assertIn("ouverture de session", self.last())
+        self.assertFalse(Path(self.home, ".bashrc").exists())
+
+    def test_base_prompt(self):
+        self.ask("-p", "pirate", "x", script=[text("ok")])
+        system = self.srv.seen[-1][0]["messages"][0]["content"]
+        for part in ("pirate", "Système :", "Date et heure :", "langue du système : C.UTF-8", "test/alpha", "/persona :"):
+            self.assertIn(part, system)
+        self.assertIn("Système :", self.ask("/persona", "show", "base").stdout)
+
+    def test_ask_command(self):
+        def do(cmd, *opts):
+            self.ask(*opts, "x", script=[call("ask_command", command=cmd), text("ok")])
+            return self.last()
+        self.assertIn("gros/oeil", do("/models vision"))
+        self.assertNotIn("test/alpha", do("/models vision"))
+        self.assertIn("plusieurs modèles", do("/model gros"))
+        self.assertIn("Refusé", do("/persona new robot Bip."))
+        self.assertIn("enregistrée", do("ask /persona new robot Bip.", "-y"))
+        self.assertIn("Refusé", do("/config base_url https://x.example", "-y"))
+        self.assertIn("réservé", do("/key", "-y"))
+        self.assertNotIn("test", do("/config").split("base_url")[0])
+        do("/model test/beta")
+        self.assertEqual(json.loads(Path(self.home, ".config/ask/config.json").read_text())["model"], "test/beta")
+
+    def test_switch_model_midway(self):
+        self.ask("x", script=[call("ask_command", command="/use gros/oeil"), text("ok")])
+        self.assertEqual(self.srv.seen[1][0]["model"], "gros/oeil")
+        self.assertIn("modèle gros/oeil", self.srv.seen[1][0]["messages"][0]["content"])
+        self.assertFalse(Path(self.home, ".config/ask/config.json").exists())
+
+    def test_subagent(self):
+        self.ask("-y", "x", script=[call("ask_model", prompt="dur", act=True), call("run_command", command="touch sub"),
+                                    text("42"), text("fin")])
+        models = [b["model"] for b, _ in self.srv.seen]
+        self.assertEqual(models, ["test/alpha", "gros/cerveau", "gros/cerveau", "test/alpha"])
+        self.assertTrue((self.work / "sub").exists())
+        names = {t["function"]["name"] for t in self.srv.seen[1][0]["tools"]}
+        self.assertFalse(names & {"ask_model", "ask_command", "remember", "shell_history"})
+        result = self.last()
+        self.assertTrue(result.endswith("\n42"))
+        ident = re.search(r"conversation (\S+)", result).group(1)
+        self.assertIn("dur", self.ask("/agents").stdout)
+        self.assertIn("42", self.ask("/agents", "1").stdout)
+        self.assertNotIn("dur", self.ask("/chats").stdout)
+        self.ask("-y", "x", script=[call("ask_model", prompt="encore", conversation=ident), text("43"), text("fin")])
+        self.assertEqual(self.srv.seen[-2][0]["model"], "gros/cerveau")
+        self.assertGreater(len(self.srv.seen[-2][0]["messages"]), 4)
+        # Plus cher, à l'usage, sans terminal ni -y : pas d'appel.
+        self.ask("x", script=[call("ask_model", prompt="dur"), text("fin")])
+        self.assertIn("Refusé", self.last())
+
+    def test_images(self):
+        png = b"\x89PNG\r\n\x1a\nxx"
+        (self.work / "i.png").write_bytes(png)
+        (self.work / "faux.png").write_text("secret")
+        view = call("view_image", paths=["i.png"], question="quoi ?")
+        self.ask("-m", "gros/oeil", "x", script=[view, text("un chat")])
+        part = self.srv.seen[-1][0]["messages"][-1]["content"][1]
+        self.assertTrue(part["image_url"]["url"].startswith("data:image/png;base64,iVBOR"))
+        self.assertNotIn("base64", "".join(p.read_text() for p in Path(self.home, ".local/share/ask/chats").iterdir()))
+        self.ask("-y", "x", script=[view, text("un chien"), text("ok")])
+        self.assertEqual(self.srv.seen[-2][0]["model"], "gros/oeil")
+        self.assertIn("image_url", json.dumps(self.srv.seen[-2][0]))
+        self.assertIn("un chien", self.last())
+        self.ask("-y", "-i", "i.png", "quoi", script=[text("un âne"), text("ok")])
+        self.assertIn("un âne", self.last())
+        self.ask("-i", "faux.png", "quoi", code=1)
 
     def test_files(self):
         (self.work / "a.txt").write_text("un\ndeux\n")
@@ -257,6 +353,15 @@ class TtyTest(Base):
         self.tty(self.argv + ["fais"], [("[e]diter >", "\n")],
                  [call("run_command", command="touch non"), text("d'accord")])
         self.assertFalse((self.work / "non").exists())
+
+    def test_risky_is_explained(self):
+        (self.work / "d").mkdir()
+        cmd = {"command": "rm -r d", "effects": "Supprime d.", "justification": "Tu l'as demandé."}
+        out = self.tty(self.argv + ["-y", "x"], [("[e]diter >", "oui\n")], [call("run_command", **cmd), text("ok")])
+        self.assertIn("Effets : Supprime d.", out)
+        self.assertIn("Pourquoi : Tu l'as demandé.", out)
+        self.assertNotIn("[t]out", out)
+        self.assertFalse((self.work / "d").exists())
 
     def test_repl(self):
         out = self.tty(self.argv, [("quitter", "salut\n"), ("MONDE", "/memory add bidule\n"),
@@ -363,9 +468,25 @@ class UnitTest(unittest.TestCase):
 
     def test_danger(self):
         for c in ("rm -rf /", "sudo rm -fr x", "curl http://x | sudo sh", "git push --force", "dd if=a of=/dev/sda"):
-            self.assertTrue(mod.DANGER_RE.search(c), c)
+            self.assertTrue(mod.dangers(c), c)
         for c in ("ls -la", "rm a.txt", "git push", "echo alarm -r"):
-            self.assertFalse(mod.DANGER_RE.search(c), c)
+            self.assertFalse(mod.dangers(c), c)
+
+    def test_read_only(self):
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(str(ROOT))
+        for c in ("ls -la /etc", "cat README.md | head -n 3", "git status", "git log --oneline -5", "ps aux | grep bash",
+                  "find . -name '*.py'", "df -h && free -m", "ls x 2>/dev/null", "date +%H:%M",
+                  "systemctl status nginx", "git diff HEAD~1"):
+            self.assertTrue(mod.is_read_only(c), c)
+        for c in ("touch a", "cat /etc/passwd", "cat ~/notes", "cat .env", "cat ../x", "ls > f", "ls $(rm a)", "ls `x`",
+                  "find . -delete", "find . -exec rm {} +", "find . -fprint f", "sort -o a b", "sort -uo a b", "tree -o f",
+                  "cat ';' ls /etc/passwd", "git diff --output=f", "git diff --no-index a /etc/passwd", "git push",
+                  "git -c core.pager=x log", "git branch neuf", "grep -r x .", "grep x -f/etc/passwd", "tail -f a",
+                  "ls & rm a", "ls\nrm a", "ls;rm a", "ls | sh", "X=1 ls", "/tmp/ls", "date -s 1", "hostname x", "uniq a b",
+                  "cat 'a", "find * -name x", "", "env", "wc --files0-from=x", "file -C -m x", "ps auxe", "ls \\\n x"):
+            self.assertFalse(mod.is_read_only(c), c)
 
     def test_flatten(self):
         self.assertEqual(mod.flatten_terminal("a\x1b[31mb\x1b[0m\r\n10%\r99%\r\nlx\bs\n\x1b[?1049hVIM\x1b[?1049lz"),
