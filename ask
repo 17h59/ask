@@ -38,7 +38,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SOURCE_URL = os.environ.get(
     "ASK_SOURCE_URL",
     "https://raw.githubusercontent.com/17h59/ask/main")
@@ -71,6 +71,7 @@ DEFAULTS = {
     "terminal_output": True,   # joint l'écran tmux / la session /record
     "redact": True,            # masque les secrets repérés dans l'historique
     "tools": True,             # mode agent (avec confirmation)
+    "auto_continue": True,     # enchaîne les questions d'un même terminal, jusqu'à « clear »
     "confirm": "normal",       # toujours | normal (lectures libres) | risque (seul le risqué est validé)
     "expert_model": "",        # modèle appelé pour les tâches difficiles (vide = choix automatique)
     "vision_model": "",        # modèle appelé pour lire les images (vide = choix automatique)
@@ -96,6 +97,14 @@ PERSONAS = {
 
 class AskError(Exception):
     pass
+
+
+class Cancelled(KeyboardInterrupt):
+    """Génération annulée ; partial contient le texte déjà reçu."""
+
+    def __init__(self, partial):
+        super().__init__()
+        self.partial = partial
 
 
 # ─────────────────────────────── Affichage ───────────────────────────────
@@ -308,6 +317,73 @@ class Spinner:
             sys.stderr.flush()
 
 
+class EscapeWatcher:
+    """Pendant une génération, Échap équivaut à Ctrl-C. Inactif sans terminal, en arrière-plan ou dans un pipe."""
+
+    typed = ""  # texte tapé pendant la génération, rendu à la prochaine saisie du mode discussion
+
+    def __init__(self):
+        self.fd, self.saved, self.thread, self.stop = None, None, None, threading.Event()
+
+    def foreground(self):
+        return os.tcgetpgrp(self.fd) == os.getpgrp()
+
+    def __enter__(self):
+        if not sys.stdout.isatty():  # « ask … | less » : le clavier appartient à less
+            return self
+        try:
+            self.fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+            if self.foreground():
+                self.saved = termios.tcgetattr(self.fd)
+                mode = termios.tcgetattr(self.fd)
+                mode[3] &= ~(termios.ICANON | termios.ECHO)
+                mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+                termios.tcsetattr(self.fd, termios.TCSANOW, mode)
+                # SIGINT peut être hérité « ignoré » d'un script lanceur : l'annulation serait sans effet.
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.thread.start()
+        except (OSError, termios.error):
+            pass
+        return self
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                if not select.select([self.fd], [], [], 0.1)[0] or not self.foreground():
+                    continue
+                # Une flèche envoie aussi ESC, mais suivi d'autres octets.
+                data = os.read(self.fd, 1024)
+                if data == b"\x1b" and not select.select([self.fd], [], [], 0.05)[0]:
+                    if not self.stop.is_set():
+                        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                    return
+                if not data.startswith(b"\x1b"):
+                    for c in data.decode("utf-8", "ignore"):
+                        EscapeWatcher.typed = EscapeWatcher.typed[:-1] if c in "\x7f\b" else EscapeWatcher.typed + c
+        except OSError:
+            pass
+
+    def __exit__(self, *_):
+        try:
+            self.stop.set()
+            if self.thread:
+                self.thread.join()
+        finally:
+            if self.saved:
+                # Sans cela, restaurer le terminal depuis l'arrière-plan suspendrait ask.
+                old = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                try:
+                    termios.tcsetattr(self.fd, termios.TCSANOW, self.saved)
+                except termios.error:
+                    pass
+                signal.signal(signal.SIGTTOU, old)
+                self.saved = None
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+
+
 # ─────────────────────────────── Stockage ───────────────────────────────
 
 def write_private(path, text):
@@ -426,7 +502,8 @@ class Chat:
             self.path = CHAT_DIR / ("%s-%d.json" % (stamp, os.getpid()))
             first = next(m["content"] for m in self.messages if m["role"] == "user")
             self.data["title"] = " ".join(clean(first).split())[:80]
-            self.data["session"] = os.environ.get("ASK_SESSION", "")
+        # Position dans le journal du terminal : un « clear » plus loin termine la conversation.
+        self.data.update(session=os.environ.get("ASK_SESSION", ""), log_pos=session_log_size())
         write_json(self.path, self.data)
 
     @staticmethod
@@ -434,6 +511,17 @@ class Chat:
         if not folder.is_dir():
             return []
         return sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+    @classmethod
+    def current(cls):
+        """Conversation en cours dans ce terminal, vide s'il n'y en a pas ou après un « clear »."""
+        session = os.environ.get("ASK_SESSION")
+        if session:
+            for p in cls.recent()[:50]:
+                chat = cls(p)
+                if chat.data.get("session") == session:
+                    return cls() if cleared_since(chat.data.get("log_pos", 0)) else chat
+        return cls()
 
     @classmethod
     def last(cls):
@@ -449,14 +537,17 @@ class Chat:
 
 # ─────────────────────────── Contexte du terminal ───────────────────────────
 
+SECRET_NAME = r"(?:passw(?:or)?d|passwd|secret|token|api[_-]?key|access[_-]?key)"
+SECRET_VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"
 SECRET_RES = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "[MASQUÉ]"),
     (re.compile(r"\b(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|AIza|hf_|npm_)[\w-]{12,}"), "[MASQUÉ]"),
     (re.compile(r"\beyJ[\w-]{8,}\.[\w-]+\.[\w-]*"), "[MASQUÉ]"),
     (re.compile(r"(://[^\s:/@]*:)[^\s@/]+(@)"), r"\1[MASQUÉ]\2"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{8,}"), r"\1 [MASQUÉ]"),
-    (re.compile(r"(?i)([\w-]*(?:passw(?:or)?d|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*"
-                r"[\"']?(?:\s*[=:]\s*|\s+(?=[^-\s])))(\"[^\"]*\"|'[^']*'|[^\s\"']+)"), r"\1[MASQUÉ]"),
+    (re.compile(r"(?i)([\w-]*%s[\w-]*[\"']?\s*[=:]\s*)%s" % (SECRET_NAME, SECRET_VALUE)), r"\1[MASQUÉ]"),
+    # Séparé par une espace, seulement pour une option : « mon secret est… » n'est pas un secret.
+    (re.compile(r"(?i)((?<!\S)--?[\w-]*%s[\w-]*\s+)%s" % (SECRET_NAME, SECRET_VALUE)), r"\1[MASQUÉ]"),
 ]
 
 
@@ -468,19 +559,44 @@ def redact(text, cfg):
 
 
 def read_tail(path, size):
+    if not path:
+        return ""
     with open(str(path), "rb") as f:
         f.seek(0, 2)
         f.seek(max(0, f.tell() - size))
         return f.read().decode("utf-8", "replace")
 
 
+def session_log_path():
+    session = os.environ.get("ASK_SESSION", "")
+    return SHELL_DIR / (session + ".log") if re.match(r"^[\w.-]+$", session) else None
+
+
+def session_log_size():
+    try:
+        return session_log_path().stat().st_size
+    except (OSError, AttributeError):
+        return 0
+
+
+CLEAR_RE = re.compile(r"(^|[;&|]\s*)(clear|cls|reset|tput\s+(clear|reset))\s*($|[;&|])")
+
+
+def cleared_since(pos):
+    """Vrai si l'écran a été effacé par une commande après cette position du journal."""
+    try:
+        with open(str(session_log_path()), "rb") as f:
+            f.seek(pos)
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (OSError, TypeError):
+        return False
+    return any(CLEAR_RE.search(line.split("\t", 3)[-1]) for line in lines)
+
+
 def session_log():
     """Journal écrit par l'intégration shell : epoch, code retour, dossier, commande."""
-    session = os.environ.get("ASK_SESSION", "")
-    if not re.match(r"^[\w.-]+$", session):
-        return []
     try:
-        lines = read_tail(SHELL_DIR / (session + ".log"), 400000).splitlines()
+        lines = read_tail(session_log_path(), 400000).splitlines()
     except OSError:
         return []
     out = []
@@ -602,7 +718,8 @@ pour cette conversation seulement.""")
     else:
         parts.append("""
 Mode d'emploi d'ask : `ask [options] question`, `ask` seul pour discuter, `cmd | ask question`.
-Options (avant la question) : -c poursuivre, -m modèle, -p persona, -i image, -w web, -y sans confirmation,
+Les questions posées dans un même terminal se suivent, jusqu'à `clear` ou `/new`. Échap ou Ctrl-C annule.
+Options (avant la question) : -c reprendre après un clear, --new question à part, -m modèle, -p persona, -i image, -w web, -y sans confirmation,
 -n sans outils, -r brut, -j JSON, -o fichier, --no-history, --no-memory, --show-context.
 Commandes (`ask /x` dans le shell, `/x` en discussion) :
 """ + "\n".join("%s : %s" % (name, fn.__doc__) for name, fn in COMMANDS.items()) +
@@ -801,9 +918,11 @@ def stream_chat(cfg, messages, tools, writer):
     if tools:
         payload["tools"] = tools
     content, calls, usage, thinking = [], {}, {}, False
-    spinner = Spinner(cfg["model"] + " réfléchit…")
-    spinner.__enter__()
+    spinner = Spinner(cfg["model"] + " réfléchit… (Échap pour annuler)")
+    escape = EscapeWatcher()
     try:
+        escape.__enter__()
+        spinner.__enter__()
         with request(cfg, cfg["base_url"].rstrip("/") + "/chat/completions", payload) as resp:
             for raw in resp:
                 line = raw.decode("utf-8", "replace").strip()
@@ -849,7 +968,10 @@ def stream_chat(cfg, messages, tools, writer):
                         slot["args"] += args if isinstance(args, str) else json.dumps(args)
     except (OSError, ValueError) as e:
         raise AskError("connexion interrompue : %s" % e)
+    except KeyboardInterrupt:
+        raise Cancelled("".join(content))
     finally:
+        escape.__exit__()
         spinner.__exit__()
         if thinking:
             sys.stderr.write("\n")
@@ -1021,7 +1143,7 @@ def ask_tty(prompt):
             tout.write(prompt)
             tout.flush()
             line = tin.readline()
-            return line.strip() if line else None
+            return clean(line).strip() if line else None
     except OSError:
         return None
 
@@ -1392,6 +1514,11 @@ def answer(cfg, chat, question, agent, make_writer, images=()):
             try:
                 sent = expand_images(trim(chat.messages), sees(cfg))
                 msg, usage = stream_chat(cfg, [system] + sent, tools, make_writer())
+            except Cancelled as e:
+                if e.partial.strip():  # gardé, pour pouvoir enchaîner avec « non, plutôt… »
+                    chat.messages.append({"role": "assistant",
+                                          "content": e.partial + "\n\n[réponse interrompue par l'utilisateur]"})
+                raise
             except HTTPFailure as e:
                 if not (tools and e.status in (400, 404, 422) and re.search(r"tool|function", e.message, re.I)):
                     raise
@@ -1429,6 +1556,26 @@ def make_writer_factory(args):
     return lambda: Raw(sys.stdout) if raw else Markdown(sys.stdout, use_color(sys.stdout))
 
 
+def read_line(prompt, readline):
+    """input(), en reprenant d'abord ce qui a été tapé pendant la réponse précédente."""
+    typed, EscapeWatcher.typed = EscapeWatcher.typed, ""
+    if "\n" in typed:
+        line, EscapeWatcher.typed = typed.split("\n", 1)
+        print(prompt.replace("\001", "").replace("\002", "") + clean(line))
+        return clean(line)
+    if not typed or not readline:
+        return input(prompt)
+
+    def refill():
+        readline.insert_text(clean(typed))
+        readline.redisplay()
+    readline.set_pre_input_hook(refill)
+    try:
+        return input(prompt)
+    finally:
+        readline.set_pre_input_hook()
+
+
 def repl(cfg, chat, agent, make_writer):
     try:
         import readline
@@ -1451,7 +1598,7 @@ def repl(cfg, chat, agent, make_writer):
     try:
         while True:
             try:
-                line = input(prompt)
+                line = read_line(prompt, readline)
                 while line.endswith("\\"):
                     line = line[:-1] + "\n" + input("… ")
             except EOFError:
@@ -1467,8 +1614,8 @@ def repl(cfg, chat, agent, make_writer):
                 if line in ("/quit", "/exit", "/q"):
                     return
                 if line == "/new":
+                    cmd_new(cfg, "")
                     chat = Chat()
-                    info("nouvelle conversation")
                 elif line.split()[0] in COMMANDS:
                     resumed = run_slash(cfg, line.split()[0], line.partition(" ")[2].strip())
                     chat = resumed or chat
@@ -1495,7 +1642,7 @@ def cmd_help(cfg, rest):
     print("Commandes (dans le shell : « ask /commande », ou directement en mode discussion) :\n")
     for name, fn in COMMANDS.items():
         print("  %-10s %s" % (name, fn.__doc__))
-    print("  %-10s %s\n  %-10s %s" % ("/new", "nouvelle conversation (mode discussion)", "/quit", "quitter"))
+    print("  %-10s %s" % ("/quit", "quitter le mode discussion"))
 
 
 def detect_billing(cfg):
@@ -1716,10 +1863,8 @@ def cmd_chats(cfg, rest):
         if not rest.isdigit() or not 1 <= int(rest) <= len(recent):
             raise AskError("aucune conversation n°" + rest)
         chat = Chat(recent[int(rest) - 1])
-        chat.data["session"] = os.environ.get("ASK_SESSION", "")
-        chat.save()
+        chat.save()  # la rattache à ce terminal
         print("Conversation reprise : %s" % chat.data.get("title", "?"))
-        info("(depuis le shell : ask -c ta question)")
         return chat
     for i, p in enumerate(recent[:20], 1):
         when = datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime("%d/%m %H:%M")
@@ -1727,6 +1872,15 @@ def cmd_chats(cfg, rest):
     if not recent:
         info("aucune conversation")
     return None
+
+
+def cmd_new(cfg, rest):
+    """repart sur une nouvelle conversation (comme « clear » dans le terminal)"""
+    chat = Chat.current()
+    if chat.messages:
+        chat.data["session"] = ""
+        write_json(chat.path, chat.data)
+    print("Nouvelle conversation.")
 
 
 def cmd_agents(cfg, rest):
@@ -2034,7 +2188,7 @@ def cmd_uninstall(cfg, rest):
 
 COMMANDS = {
     "/help": cmd_help, "/setup": cmd_setup, "/key": cmd_key, "/model": cmd_model, "/models": cmd_models,
-    "/use": cmd_use, "/agents": cmd_agents,
+    "/use": cmd_use, "/new": cmd_new, "/agents": cmd_agents,
     "/persona": cmd_persona, "/memory": cmd_memory, "/chats": cmd_chats, "/record": cmd_record,
     "/config": cmd_config, "/balance": cmd_balance, "/update": cmd_update, "/uninstall": cmd_uninstall,
 }
@@ -2060,7 +2214,8 @@ def parse_args(argv):
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p._optionals.title = "options"
     a = p.add_argument
-    a("-c", "--continue", dest="cont", action="store_true", help="poursuit la dernière conversation de ce terminal")
+    a("-c", "--continue", dest="cont", action="store_true", help="reprend la dernière conversation, même après clear")
+    a("--new", action="store_true", help="question à part, sans la conversation en cours")
     a("-m", "--model", metavar="ID", help="modèle pour cette fois")
     a("-p", "--persona", metavar="NOM", help="persona pour cette fois")
     a("-i", "--image", metavar="FICHIER", action="append", default=[], help="joint une image (répétable)")
@@ -2124,7 +2279,13 @@ def main():
         load_image(path)
     if images and not question:
         question = "Décris cette image."
-    chat = Chat.last() if args.cont else Chat()
+    chat = Chat()
+    if args.cont:
+        chat = Chat.last()
+    elif cfg["auto_continue"] and not args.new and not args.json:
+        chat = Chat.current()
+        if chat.messages and sys.stderr.isatty():
+            info("↪ suite de la conversation (clear ou ask /new pour repartir de zéro)")
     agent = Agent(cfg, auto=args.yes)
     if not question:
         return repl(cfg, chat, agent, make_writer_factory(args))
@@ -2151,5 +2312,5 @@ if __name__ == "__main__":
         print(sty("ask : ", "1;31") + str(e), file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
-        print(file=sys.stderr)
+        info("annulé")
         sys.exit(130)

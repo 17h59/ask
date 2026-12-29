@@ -77,6 +77,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(200, json.dumps({"usd_balance": "12.5"}))
         s.seen.append((body, self.headers["Authorization"]))
         step = s.script.pop(0)
+        if step == "lent":  # commence à répondre puis se fige
+            self.reply(200, "data: %s\n\n" % json.dumps(text("debut\n")[0]), "text/event-stream")
+            self.wfile.flush()
+            time.sleep(6)
+            return None
         if isinstance(step, tuple):
             return self.reply(step[0], json.dumps({"error": {"message": step[1]}}))
         self.reply(200, "".join("data: %s\n\n" % json.dumps(c) for c in step) + "data: [DONE]\n\n",
@@ -150,6 +155,35 @@ class CliTest(Base):
                          ["system", "user", "assistant", "user"])
         self.ask("neuf", script=[text("ok")])
         self.assertEqual(len(self.srv.seen[2][0]["messages"]), 2)
+
+    def test_session_continues_until_clear(self):
+        def count(*args):
+            self.ask(*args, script=[text("ok")])
+            return len(self.srv.seen[-1][0]["messages"])
+        self.env["ASK_SESSION"] = "s1"
+        log = Path(self.home, ".local/state/ask/shell/s1.log")
+        log.parent.mkdir(parents=True)
+
+        def shell(cmd):
+            with open(str(log), "a") as f:
+                f.write("1\t0\t/\t%s\n" % cmd)
+        self.assertEqual(count("a"), 2)
+        shell("ask a")
+        self.assertEqual(count("b"), 4)
+        self.assertEqual(count("--new", "x"), 2)
+        self.assertEqual(count("c"), 4)
+        shell("echo clear")
+        self.assertEqual(count("d"), 6)
+        shell("cd / && clear")
+        self.assertEqual(count("e"), 2)
+        self.assertEqual(count("f"), 4)
+        self.ask("/new")
+        self.assertEqual(count("g"), 2)
+        self.env["ASK_SESSION"] = "s2"
+        self.assertEqual(count("h"), 2)
+        self.ask("/config", "auto_continue", "off")
+        self.assertEqual(count("i"), 2)
+        self.assertEqual(count("-c", "j"), 4)
 
     def test_pipe_json_output_web(self):
         r = self.ask("-w", "-j", "-o", "out.md", "explique", stdin="boom\n", script=[text("rép")])
@@ -363,6 +397,27 @@ class TtyTest(Base):
         self.assertNotIn("[t]out", out)
         self.assertFalse((self.work / "d").exists())
 
+    def test_escape_cancels(self):
+        self.env["ASK_SESSION"] = "s1"
+        for key in ("\x1b", "\x03"):
+            start = time.time()
+            out = self.tty(self.argv + ["--new", "x"], [("debut", key)], ["lent"])
+            self.assertIn("annulé", out)
+            self.assertLess(time.time() - start, 3)
+        self.tty(self.argv + ["non"], [], [text("ok")])
+        self.assertIn("debut\n\n\n[réponse interrompue", self.srv.seen[-1][0]["messages"][2]["content"])
+
+    def test_escape_works_when_sigint_was_ignored(self):
+        out = self.tty(["sh", "-c", "trap '' INT; exec %s %s x" % (sys.executable, ASK)], [("debut", "\x1b")], ["lent"])
+        self.assertIn("annulé", out)
+
+    def test_arrow_keys_do_not_cancel_and_tty_is_restored(self):
+        out = self.tty(["sh", "-c", "stty -g; %s %s x; stty -g" % (sys.executable, ASK)], [("debut", "\x1b[A")], ["lent"])
+        self.assertNotIn("annulé", out)
+        modes = re.findall(r"^[0-9a-f]+(?::[0-9a-f]+)+", out, re.M)
+        self.assertEqual(len(modes), 2, out)
+        self.assertEqual(modes[0], modes[1])
+
     def test_repl(self):
         out = self.tty(self.argv, [("quitter", "salut\n"), ("MONDE", "/memory add bidule\n"),
                                    ("enregistré", "suite\n"), ("FIN", "/quit\n")],
@@ -487,6 +542,13 @@ class UnitTest(unittest.TestCase):
                   "ls & rm a", "ls\nrm a", "ls;rm a", "ls | sh", "X=1 ls", "/tmp/ls", "date -s 1", "hostname x", "uniq a b",
                   "cat 'a", "find * -name x", "", "env", "wc --files0-from=x", "file -C -m x", "ps auxe", "ls \\\n x"):
             self.assertFalse(mod.is_read_only(c), c)
+
+    def test_redact(self):
+        for t in ("export DB_PASSWORD=abc123", "x --token abc123", "x --api-key='abc123'", "mdp password: abc123",
+                  "curl -H 'Authorization: Bearer abc123456'", "https://moi:abc123@h/"):
+            self.assertNotIn("abc123", mod.redact(t, {"redact": True}), t)
+        for t in ("mon mot secret est banane", "git commit -m 'token perdu'", "man passwd"):
+            self.assertEqual(mod.redact(t, {"redact": True}), t)
 
     def test_flatten(self):
         self.assertEqual(mod.flatten_terminal("a\x1b[31mb\x1b[0m\r\n10%\r99%\r\nlx\bs\n\x1b[?1049hVIM\x1b[?1049lz"),

@@ -18,7 +18,7 @@ place `ask` dans `~/.local/bin`, branche bash, zsh et fish, puis demande ta clef
 ask comment trouver les gros fichiers
 ask pourquoi ma dernière commande a échoué
 ask renomme toutes les photos de ce dossier par date
-ask -c et dans l\'autre sens                  # poursuit la conversation
+ask et dans l\'autre sens                     # se souvient de la question précédente
 make 2>&1 | ask explique l\'erreur
 ask -w -o notes.md les nouveautés de Python   # recherche web, copie dans un fichier
 ask -i capture.png que dit cette erreur       # joint une image
@@ -28,6 +28,14 @@ ask                                           # mode discussion
 
 Les options se placent avant la question (`ask --help`). Une apostrophe ouvre une chaîne dans le shell :
 écris `\'`, mets la question entre guillemets, ou passe en mode discussion.
+
+Les questions posées dans un même terminal forment une conversation, jusqu'à `clear`, `ask /new` ou la fermeture
+du terminal. Ctrl-L n'est pas détecté. `ask --new` pose une question à part, `ask -c` reprend la dernière
+conversation même après un `clear`, et `ask /config auto_continue off` rend les questions indépendantes. `--json`
+part toujours de zéro. Ce suivi demande l'intégration shell posée par l'installeur.
+
+**Échap** ou Ctrl-C annule une réponse en cours ; le texte déjà reçu reste dans la conversation. Pendant une
+commande lancée par `ask`, c'est Ctrl-C.
 
 ## Commandes
 
@@ -40,6 +48,7 @@ Elles marchent dans le shell (`ask /memory`) comme en mode discussion (`/memory`
 | `/agents [n°]`, `clear` | lire les échanges avec d'autres modèles |
 | `/persona [nom]`, `new`, `edit`, `show`, `rm` | changer ou créer une personnalité |
 | `/memory`, `add`, `rm`, `edit`, `clear` | gérer les souvenirs |
+| `/new` | repartir sur une nouvelle conversation |
 | `/chats [n°]`, `clear` | reprendre une conversation |
 | `/record` | shell dont `ask` voit aussi les sorties |
 | `/config [clef valeur]`, `/key`, `/balance` | réglages, clef API, solde |
